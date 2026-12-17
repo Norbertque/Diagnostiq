@@ -63,10 +63,18 @@ public static class BatteryProbe
     }
 }
 
+/// <param name="Charging">Windows or the battery reports it charging.</param>
 /// <param name="DischargeRateMw">Power drawn from the battery right now (0 on AC).</param>
+/// <param name="ChargeRateMw">Power going into the battery right now. Right after plug-in it is often only a few hundred mW.</param>
 public sealed record BatteryLive(int? ChargePercent, bool? OnAcPower, bool? Charging, int? DischargeRateMw, int? ChargeRateMw, long? RemainingMWh)
 {
+    /// <summary>Below this a reported charge rate is a charger still ramping up, or a battery that doesn't report it, not a real figure.</summary>
+    public const int MinChargeRateMw = 1000;
+
     public double? DischargeWatts => DischargeRateMw is > 0 ? DischargeRateMw / 1000.0 : null;
+
+    /// <summary>Charge rate in watts, or null when there isn't a meaningful one (never "0 W" while charging).</summary>
+    public double? ChargeWatts => ChargeRateMw is >= MinChargeRateMw ? ChargeRateMw / 1000.0 : null;
 
     /// <summary>Time left at the current drain; only meaningful while unplugged.</summary>
     public TimeSpan? EstimatedRuntime => DischargeRateMw is > 0 && RemainingMWh is > 0
@@ -83,6 +91,8 @@ public static class BatteryLiveProbe
         if (ps.BatteryFlag == 128) return null;   // no system battery
         bool? onAc = ps.ACLineStatus switch { 0 => false, 1 => true, _ => null };
         int? percent = ps.BatteryLifePercent <= 100 ? ps.BatteryLifePercent : null;
+        // Windows' own charging flag (bit 8; 255 = unknown). Some firmware leaves the WMI flag below false while charging.
+        bool windowsCharging = ps.BatteryFlag != 255 && (ps.BatteryFlag & 8) != 0;
 
         List<System.Management.ManagementBaseObject> status;
         // WMI can also fail with COM errors while the service restarts; the power status above still stands.
@@ -91,16 +101,92 @@ public static class BatteryLiveProbe
         {
             status = [];
         }
-        if (status.Count == 0) return new BatteryLive(percent, onAc, null, null, null, null);
+        if (status.Count == 0) return new BatteryLive(percent, onAc, windowsCharging ? true : null, null, null, null);
 
         // Dual-battery laptops report one instance per pack.
         int Sum(string p) => status.Sum(s => s.Int(p) is > 0 and var v ? v : 0);
         return new BatteryLive(percent, onAc,
-            Charging: status.Any(s => s.Bool("Charging") == true),
+            Charging: windowsCharging || status.Any(s => s.Bool("Charging") == true),
             DischargeRateMw: Sum("DischargeRate"),
             ChargeRateMw: Sum("ChargeRate"),
-            RemainingMWh: status.Sum(s => s.Long("RemainingCapacity") ?? 0));
+            RemainingMWh: status.Sum(s => s.Long("RemainingCapacity") is >= 0 and < uint.MaxValue and var c ? c : 0));
     }
+}
+
+public enum ChargeState
+{
+    Charging,
+    /// <summary>On AC but not charging with the battery at <see cref="ChargeCheck.NearlyFullPercent"/> or more: laptops don't top up a nearly full battery.</summary>
+    NearlyFull,
+    NotCharging,
+}
+
+/// <param name="Watts">The charge rate once it settled, or null when the battery didn't report a meaningful one.</param>
+public sealed record ChargeVerdict(ChargeState State, double? Watts, int? Percent)
+{
+    /// <summary>Lower-case phrase for the step and the report, such as "charging at 45 W".</summary>
+    public string Detail => State switch
+    {
+        ChargeState.Charging => Watts is { } w ? $"charging at {w:0} W" : "charging",
+        ChargeState.NearlyFull => Percent >= 100
+            ? "battery already full, so charging couldn't be confirmed"
+            : $"battery at {Percent}%: laptops don't top up a nearly full battery, so charging couldn't be confirmed",
+        _ => "Windows reports it plugged in but not charging" + (Percent is { } p ? $" (battery at {p}%)" : ""),
+    };
+}
+
+/// <summary>
+/// Judges a freshly plugged-in charger from battery readings taken about once a second. One reading
+/// right after plug-in says little: the charge controller takes a few seconds to start, and the reported
+/// charge rate a few more to climb from a few hundred milliwatts to the real figure. So any sign of
+/// charging confirms it, and the rate is taken once it stops climbing.
+/// </summary>
+public sealed class ChargeCheck
+{
+    /// <summary>Readings to wait, in all, for charging to start and its rate to settle (about 12 s).</summary>
+    public const int MaxReadings = 12;
+    /// <summary>Once charging, readings to wait for the rate to settle before going on without it.</summary>
+    public const int RateReadings = 6;
+    /// <summary>At or above this, a battery that doesn't start charging is topped up, not faulty.</summary>
+    public const int NearlyFullPercent = 95;
+    /// <summary>Stored energy must rise by this much, on two readings in a row, to count as charging: less is gauge noise.</summary>
+    public const long MinEnergyRiseMWh = 20;
+
+    private int _readings, _chargingAt = -1, _energyRises;
+    private long? _firstRemaining;
+    private int? _percent;
+    private double? _watts, _settledWatts;
+
+    public bool Charging => _chargingAt >= 0;
+
+    /// <summary>True once there is enough for a verdict.</summary>
+    public bool Done => _readings >= MaxReadings || Charging && (_settledWatts is not null || _readings - _chargingAt >= RateReadings);
+
+    /// <summary>Adds one reading (null when the battery couldn't be read this time) and returns <see cref="Done"/>.</summary>
+    public bool Add(BatteryLive? b)
+    {
+        _readings++;
+        if (b is null) { _watts = null; return Done; }
+        _percent = b.ChargePercent ?? _percent;
+        if (b.RemainingMWh is > 0) _firstRemaining ??= b.RemainingMWh;
+        _energyRises = b.RemainingMWh >= _firstRemaining + MinEnergyRiseMWh ? _energyRises + 1 : 0;
+
+        // Any sign counts: a charging flag, a charge rate, or stored energy going up (some firmware never sets the flag).
+        bool charging = b.Charging == true || b.OnAcPower != false && (b.ChargeRateMw > 0 || _energyRises >= 2);
+        if (charging && _chargingAt < 0) _chargingAt = _readings;
+
+        // Settled once it stops climbing: two meaningful readings in a row, the second no more than 10 % up.
+        // A rate still climbing when time runs out isn't reported: a low figure would understate the charger.
+        double? w = Charging ? b.ChargeWatts : null;
+        if (w is not null && _watts is { } previous && w <= previous * 1.1) _settledWatts = w;
+        _watts = w;
+        return Done;
+    }
+
+    public ChargeVerdict Verdict =>
+        Charging ? new(ChargeState.Charging, _settledWatts, _percent)
+        : _percent >= NearlyFullPercent ? new(ChargeState.NearlyFull, null, _percent)
+        : new(ChargeState.NotCharging, null, _percent);
 }
 
 /// <summary>Raises <see cref="AcChanged"/> when the charger is plugged in or pulled out.</summary>

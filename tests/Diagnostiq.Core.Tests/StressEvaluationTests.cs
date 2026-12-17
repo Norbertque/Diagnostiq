@@ -1,4 +1,5 @@
 using Diagnostiq.Core.Network;
+using Diagnostiq.Core.Reporting;
 using Diagnostiq.Core.Storage;
 using Diagnostiq.Core.Stress;
 using Diagnostiq.Core.Testing;
@@ -60,7 +61,7 @@ public class StressEvaluationTests
     {
         var results = Evaluate.Stress(Report(new(false, null, 120))).ToList();
         Assert.All(results, r => Assert.Equal(TestOutcome.Pass, r.Outcome));
-        Assert.Equal("Stable, 85 °C max. Held 120% of its base speed.", results.Single(r => r.Id == TestIds.Cpu).Detail);
+        Assert.Equal("Stable, 80 °C sustained, 85 °C peak. Held 120% of its base speed.", results.Single(r => r.Id == TestIds.Cpu).Detail);
     }
 
     [Fact]
@@ -70,7 +71,7 @@ public class StressEvaluationTests
         Assert.Equal(TestOutcome.Fail, results[TestIds.Cpu].Outcome);
         Assert.Equal(TestOutcome.Fail, results[TestIds.Memory].Outcome);
         Assert.Equal(TestOutcome.Fail, results[TestIds.SurfaceScan].Outcome);
-        Assert.Contains("Overheating slowed the processor to 55% of its base speed (thermal throttling, 99 °C max)", results[TestIds.Cpu].Detail);
+        Assert.Contains("Overheating slowed the processor to 55% of its base speed (thermal throttling, 80 °C sustained, 99 °C peak)", results[TestIds.Cpu].Detail);
         Assert.StartsWith("12 errors found in 8 GB tested.", results[TestIds.Memory].Detail);
         Assert.StartsWith("2 unreadable areas out of", results[TestIds.SurfaceScan].Detail);
     }
@@ -88,7 +89,7 @@ public class StressEvaluationTests
     {
         var cpu = Evaluate.Stress(Report(new(true, "power", 70))).First();
         Assert.Equal(TestOutcome.Warn, cpu.Outcome);
-        Assert.StartsWith("Held only 70% of its base speed while cool (85 °C max).", cpu.Detail);
+        Assert.StartsWith("Held only 70% of its base speed while cool (80 °C sustained, 85 °C peak).", cpu.Detail);
     }
 
     [Fact]
@@ -120,7 +121,94 @@ public class StressEvaluationTests
         var onBattery = Report(new(false, null, null)) with { Samples = Run(300, 120, 80, onAc: false) };
         var cpu = Evaluate.Stress(onBattery).Single(r => r.Id == TestIds.Cpu);
         Assert.Equal(TestOutcome.Pass, cpu.Outcome);
-        Assert.Equal("Stable, 85 °C max. Speed not checked because it ran on battery.", cpu.Detail);
+        Assert.Equal("Stable, 80 °C sustained, 85 °C peak. Speed not checked because it ran on battery.", cpu.Detail);
+    }
+
+    /// <summary>A 5-minute run at <paramref name="temp"/> °C that holds its clock, with <paramref name="hot"/> seconds at 100 °C starting at <paramref name="from"/>.</summary>
+    private static StressReport Heat(double temp, int hot, int from = 0, bool approximate = false)
+    {
+        var samples = Run(300, 120, temp)
+            .Select((s, i) => i >= from && i < from + hot ? s with { CpuTempC = 100, TempLimited = approximate } : s with { TempLimited = approximate })
+            .ToList();
+        return Report(StressSession.AnalyzeThrottle(samples), maxTemp: samples.Max(s => s.CpuTempC)) with { Samples = samples, TempLimited = approximate };
+    }
+
+    [Fact]
+    public void A_brief_spike_as_the_load_starts_is_not_overheating()
+    {
+        // 100 °C for the first 5 seconds, before the fan catches up, then 78 °C.
+        var cpu = Evaluate.Stress(Heat(78, hot: 5)).Single(r => r.Id == TestIds.Cpu);
+        Assert.Equal(TestOutcome.Pass, cpu.Outcome);
+        Assert.Equal("Stable, 78 °C sustained, 100 °C peak. Held 120% of its base speed.", cpu.Detail);
+    }
+
+    [Fact]
+    public void A_short_spike_mid_run_is_not_overheating() =>
+        Assert.Equal(TestOutcome.Pass, Evaluate.Stress(Heat(80, hot: 20, from: 150)).Single(r => r.Id == TestIds.Cpu).Outcome);
+
+    [Fact]
+    public void Hot_for_part_of_the_run_is_not_overheating() =>
+        // 100 °C for 60 % of the load phase: hot, but it didn't stay there.
+        Assert.Equal(TestOutcome.Pass, Evaluate.Stress(Heat(85, hot: 144, from: 156)).Single(r => r.Id == TestIds.Cpu).Outcome);
+
+    [Fact]
+    public void Staying_at_100_degrees_is_overheating()
+    {
+        // Cool for the first 40 seconds, then 100 °C to the end.
+        var cpu = Evaluate.Stress(Heat(70, hot: 260, from: 40)).Single(r => r.Id == TestIds.Cpu);
+        Assert.Equal(TestOutcome.Fail, cpu.Outcome);
+        Assert.Equal("Overheated, staying at 100 °C or more for most of the run. Clean the fan and vents and replace the thermal paste.", cpu.Detail);
+    }
+
+    [Fact]
+    public void Pinned_at_the_sensor_limit_is_overheating()
+    {
+        // Intel sensors can't read above the 100 °C limit: a processor held there reads 98-100 °C.
+        double[] dither = [100, 99, 100, 98, 99, 100, 99, 98];
+        var samples = Run(300, 120, 70).Select((s, i) => i < 30 ? s : s with { CpuTempC = dither[i % dither.Length] }).ToList();
+        var cpu = Evaluate.Stress(Report(StressSession.AnalyzeThrottle(samples), maxTemp: 100) with { Samples = samples }).Single(r => r.Id == TestIds.Cpu);
+        Assert.Equal(TestOutcome.Fail, cpu.Outcome);
+        Assert.StartsWith("Overheated, staying at 98 °C or more for most of the run.", cpu.Detail);
+    }
+
+    [Fact]
+    public void A_spike_does_not_turn_power_limiting_into_overheating()
+    {
+        // Slow at 70 °C with a 3-second blip to 100 °C after warm-up: power limited, not overheating.
+        var samples = Run(120, 60, 70).Select((s, i) => i is >= 40 and < 43 ? s with { CpuTempC = 100 } : s).ToList();
+        var throttle = StressSession.AnalyzeThrottle(samples);
+        Assert.Equal("power", throttle.Reason);
+        var cpu = Evaluate.Stress(Report(throttle, maxTemp: 100) with { Samples = samples }).Single(r => r.Id == TestIds.Cpu);
+        Assert.Equal(TestOutcome.Warn, cpu.Outcome);
+    }
+
+    [Theory]
+    [InlineData(80, 85, true)]
+    [InlineData(98.5, 98.6, false)]   // both print as 99
+    [InlineData(98.4, 98.6, true)]
+    public void Peak_is_shown_only_when_it_prints_higher(double sustained, double peak, bool shown) =>
+        Assert.Equal(shown, Evaluate.PeakShown(sustained, peak));
+
+    [Fact]
+    public void An_approximate_sensor_never_fails_for_heat() =>
+        Assert.Equal(TestOutcome.Pass, Evaluate.Stress(Heat(70, hot: 260, from: 40, approximate: true)).Single(r => r.Id == TestIds.Cpu).Outcome);
+
+    [Fact]
+    public void Sustained_temperature_ignores_warm_up_and_brief_peaks()
+    {
+        var samples = Run(100, 120, 80).Select((s, i) => i < 10 || i == 50 ? s with { CpuTempC = 100 } : s).ToList();
+        Assert.Equal(80, StressSession.SustainedTemp(samples));
+        Assert.Null(StressSession.SustainedTemp(Run(100, 120, 80).Select(s => s with { CpuTempC = null }).ToList()));
+        Assert.Null(StressSession.SustainedTemp([]));
+    }
+
+    [Fact]
+    public void Report_shows_sustained_and_peak()
+    {
+        var model = ReportModel.Build(TestSnapshots.Create(), new TestRun { Stress = Heat(78, hot: 5) });
+        Assert.Equal(100, model.Stress!.MaxTempC);
+        Assert.Equal(78, model.Stress.SustainedTempC);
+        Assert.Contains(System.Net.WebUtility.HtmlEncode("78 °C sustained · 100 °C peak"), HtmlReport.Render(model));
     }
 
     [Fact]

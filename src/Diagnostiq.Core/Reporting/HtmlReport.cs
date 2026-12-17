@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Text;
 using Diagnostiq.Core.Scoring;
+using Diagnostiq.Core.Testing;
 
 namespace Diagnostiq.Core.Reporting;
 
@@ -101,8 +102,11 @@ public static class HtmlReport
     private static string StressSection(ReportStress st)
     {
         var sb = new StringBuilder("<section><h2>Stress test</h2>");
+        string approx = st.TempApproximate ? " (approximate sensor)" : "";
         sb.Append($"<p>{E(Join($"{st.Minutes.ToString("0.#", Inv)} minutes under full load",
-            st.MaxTempC is { } mx ? $"{mx:0} °C max{(st.TempApproximate ? " (approximate sensor)" : "")}" : null,
+            // Sustained first: a brief peak as the load starts isn't how hot the laptop runs.
+            st.SustainedTempC is { } held ? $"{held:0} °C sustained{approx}" : null,
+            st.MaxTempC is { } mx ? (st.SustainedTempC is not { } h ? $"{mx:0} °C max{approx}" : Evaluate.PeakShown(h, mx) ? $"{mx:0} °C peak" : null) : null,
             st.AverageTempC is { } av ? $"{av:0} °C average" : null,
             st.SustainedClockPercent is { } p ? $"{p:0}% of base clock sustained" : null,
             st.Throttling))}.</p>");

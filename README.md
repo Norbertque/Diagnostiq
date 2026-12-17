@@ -25,8 +25,9 @@ One `Diagnostiq.exe`, nothing to install. It runs from a USB stick.
 **Automatic check (fullscreen, guided)**
 1. Quick checks: Wi-Fi scan, network adapters and internet connection.
 2. **Stress test** (2, 5 or 15 minutes). The processor, memory pattern test and disk surface scan run
-   at the same time, with live temperature, clock speed, fans and throttling detection. There is an
-   optional battery drain test.
+   at the same time, with live temperature, clock speed, fans and throttling detection. Overheating is
+   judged on the temperature held for most of the run, so a brief spike to 100 °C as the load starts
+   doesn't count. There is an optional battery drain test.
 3. Disk speed on an idle system.
 4. Hands-on slides:
    - screen colours and dead pixels, and brightness;
@@ -35,7 +36,7 @@ One `Diagnostiq.exe`, nothing to install. It runs from a USB stick.
    - left and right speakers plus a frequency sweep, headphone jack and microphone level;
    - camera;
    - USB ports (plug something into each port);
-   - charger unplug and replug.
+   - charger unplug and replug, with the charge rate once it settles.
 5. Summary with the health score. The report is saved on its own.
 
 Navigation is by mouse or touchpad only, and Esc never quits. You can skip any step.
@@ -51,7 +52,7 @@ The score starts at 100.
   - a failing drive or disk surface errors;
   - memory errors;
   - a faulty screen or keys;
-  - thermal throttling under load;
+  - thermal throttling, or sitting at the 100 °C limit for most of the stress test;
   - a battery below 40 % of its original capacity.
 - **Major faults** cost 15 points: speakers, touchpad, camera, microphone, USB, charger, Wi-Fi, or a
   battery at 40–60 %.

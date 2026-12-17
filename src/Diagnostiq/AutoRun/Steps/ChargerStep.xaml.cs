@@ -6,14 +6,14 @@ namespace Diagnostiq.AutoRun.Steps;
 
 /// <summary>
 /// Unplug and plug the charger back in; passes by itself once both are seen and the battery
-/// reports charging (or is already full). Also the reminder to reconnect after the drain test.
+/// charges (or is too full to start). Also the reminder to reconnect after the drain test.
 /// </summary>
 public partial class ChargerStep : StepView
 {
     private ChargerWatcher? _watcher;
     private bool _sawUnplug, _sawPlug, _finishing;
     private int _plugs;
-    private string? _chargeDetail;
+    private ChargeVerdict? _verdict;
 
     public ChargerStep() => InitializeComponent();
 
@@ -42,7 +42,7 @@ public partial class ChargerStep : StepView
             {
                 // Unplugged again after "not charging" (a cable check): start the plug-in half over.
                 _sawPlug = false;
-                _chargeDetail = null;
+                _verdict = null;
                 Ctx.Suggest(null);
             }
             Refresh();
@@ -54,23 +54,22 @@ public partial class ChargerStep : StepView
         PlugText.Text = "Checking that it charges…";
         Refresh();
 
-        // Give the charge controller a few seconds to start.
-        BatteryLive? live = null;
-        for (int i = 0; i < 8; i++)
+        // The step ended while waiting (its verdict is already in), or the charger was pulled or replugged meanwhile.
+        bool Stale() => _watcher is null || plug != _plugs || !_sawPlug;
+
+        // Give the charge controller time to start and the charge rate time to settle (see ChargeCheck).
+        var check = new ChargeCheck();
+        while (true)
         {
             await Task.Delay(TimeSpan.FromSeconds(1));
-            live = await Task.Run(ReadBattery);
-            if (live?.Charging == true || live?.ChargePercent >= 99) break;
+            if (Stale()) return;
+            var reading = await Task.Run(ReadBattery);
+            if (Stale()) return;
+            bool wasCharging = check.Charging;
+            if (check.Add(reading)) break;
+            if (check.Charging && !wasCharging) PlugText.Text = "Charging. Measuring the charge rate…";
         }
-        // The step ended while waiting (its verdict is already in), or the charger was pulled or replugged meanwhile.
-        if (_watcher is null || plug != _plugs || !_sawPlug) return;
-        _chargeDetail = live switch
-        {
-            { Charging: true, ChargeRateMw: > 0 } l => $"charging at {l.ChargeRateMw / 1000.0:0} W",
-            { Charging: true } => "charging",
-            { ChargePercent: >= 99 } => "battery already full, so charging couldn't be confirmed",
-            _ => "Windows reports it plugged in but not charging",
-        };
+        _verdict = check.Verdict;
         Refresh();
     }
 
@@ -85,19 +84,21 @@ public partial class ChargerStep : StepView
     {
         UnplugIcon.State = _sawUnplug ? CheckState.Pass : null;
         UnplugText.Text = _sawUnplug ? "Detected." : "Waiting…";
-        bool charging = _chargeDetail is not null && !_chargeDetail.StartsWith("Windows reports", StringComparison.Ordinal);
-        PlugIcon.State = _chargeDetail is null ? null : charging ? CheckState.Pass : CheckState.Warn;
-        if (_chargeDetail is not null) PlugText.Text = char.ToUpperInvariant(_chargeDetail[0]) + _chargeDetail[1..] + ".";
+        // A battery too full to start charging isn't a charger fault.
+        bool charging = _verdict is not null && _verdict.State != ChargeState.NotCharging;
+        PlugIcon.State = _verdict is null ? null : charging ? CheckState.Pass : CheckState.Warn;
+        if (_verdict is not null) PlugText.Text = char.ToUpperInvariant(_verdict.Detail[0]) + _verdict.Detail[1..] + ".";
         else if (!_sawPlug) PlugText.Text = "Waiting…";
 
         Instruction.Text = !_sawUnplug ? "Unplug the charger."
                          : !_sawPlug ? "Now plug the charger back in."
                          : charging ? "The charger works."
-                         : _chargeDetail is null ? "Plugged in."
+                         : _verdict is null ? "Plugged in."
                          : "Plugged in, but not charging. Check the connector and cable, or try another outlet. " +
+                           "A battery charge limit set in the maker's app or the BIOS also stops charging. " +
                            "If it still won't charge, choose Fail (top right).";
 
-        if (_sawUnplug && _sawPlug && _chargeDetail is not null)
+        if (_sawUnplug && _sawPlug && _verdict is not null)
         {
             // Not charging is only suggested: replugging after a cable check can still turn it into a pass.
             if (charging && !_finishing) { _finishing = true; Ctx.Suggest(TestOutcome.Pass); _ = FinishSoonAsync(); }
@@ -114,8 +115,8 @@ public partial class ChargerStep : StepView
 
     protected override string? Detail(TestOutcome outcome) => outcome switch
     {
-        TestOutcome.Pass => _chargeDetail is null ? "Charger works." : $"Unplug and plug-in detected; {_chargeDetail}.",
-        TestOutcome.Fail => _chargeDetail is not null ? $"Charger problem: {_chargeDetail}." : "The charger wasn't detected.",
+        TestOutcome.Pass => _verdict is null ? "Charger works." : $"Unplug and plug-in detected; {_verdict.Detail}.",
+        TestOutcome.Fail => _verdict is not null ? $"Charger problem: {_verdict.Detail}." : "The charger wasn't detected.",
         _ => null,
     };
 

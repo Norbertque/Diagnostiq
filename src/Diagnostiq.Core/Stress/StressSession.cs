@@ -40,7 +40,11 @@ public sealed record StressReport(
     SurfaceScanResult? Scan,
     string? ScanSkipped,
     DrainResult? Drain,
-    StressParts Parts = StressParts.All);
+    StressParts Parts = StressParts.All)
+{
+    /// <summary>The temperature held for most of the run; a brief spike doesn't raise it. See <see cref="StressSession.SustainedTemp"/>.</summary>
+    public double? SustainedTempC => StressSession.SustainedTemp(Samples);
+}
 
 /// <summary>Which parts of the burn-in run. Automatic mode runs all three together.</summary>
 [Flags]
@@ -176,6 +180,7 @@ public sealed class StressSession(SensorService? sensors, int? scanDisk, TimeSpa
     /// Turbo lifts clocks well above base for the first seconds, so the first 20 % is ignored.
     /// Sustained clocks below 90 % of base under full load on AC mean the laptop can't hold its
     /// rated speed: hot = thermal throttling (dried paste, clogged fan), cool = power limiting.
+    /// "Hot" is the median temperature while slow, so one brief spike can't turn power limiting into overheating.
     /// </summary>
     public static ThrottleVerdict AnalyzeThrottle(IReadOnlyList<StressSample> samples)
     {
@@ -189,8 +194,22 @@ public sealed class StressSession(SensorService? sensors, int? scanDisk, TimeSpa
         double median = perf[perf.Count / 2];
         if (median >= 90) return new(false, null, median);
 
-        double? hottest = steady.Max(s => s.CpuTempC);
-        return new(true, hottest >= 90 ? "thermal" : "power", median);
+        var temps = steady.Where(s => s.CpuTempC is not null).Select(s => s.CpuTempC!.Value).Order().ToList();
+        double? typical = temps.Count > 0 ? temps[temps.Count / 2] : null;
+        return new(true, typical >= 90 ? "thermal" : "power", median);
+    }
+
+    /// <summary>
+    /// The temperature the processor stayed at or above for 80 % of the run after warm-up (the first 20 %,
+    /// as for throttling). Many laptops touch 100 °C for a few seconds when the load starts, before the fan
+    /// catches up, and then settle much lower: that isn't overheating. One that sits at 100 °C is.
+    /// </summary>
+    public static double? SustainedTemp(IReadOnlyList<StressSample> samples)
+    {
+        var temps = samples.Skip(samples.Count / 5)
+            .Where(s => s.CpuTempC is not null).Select(s => s.CpuTempC!.Value)
+            .Order().ToList();
+        return temps.Count < 5 ? null : temps[temps.Count / 5];
     }
 
     /// <summary>The unplugged stretch of the run: average draw, charge lost, runtime at this load.</summary>
