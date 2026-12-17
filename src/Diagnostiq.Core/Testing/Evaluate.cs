@@ -11,6 +11,13 @@ public static class Evaluate
     public const double SlowReadMBps = 100;
 
     /// <summary>
+    /// Held for most of the stress run (<see cref="StressReport.SustainedTempC"/>), this is overheating: the
+    /// processor sits at its 100 °C limit. Intel sensors can't read above that limit, so a processor pinned
+    /// there reads 98–100 °C, not a steady 100.
+    /// </summary>
+    public const double OverheatC = 98;
+
+    /// <summary>
     /// Results only for the parts that were selected, so a CPU-only run doesn't overwrite an earlier memory result.
     /// A run stopped early (Skip or Exit) still reports the faults it found, but a clean partial run is Skipped, not Pass.
     /// </summary>
@@ -59,16 +66,18 @@ public static class Evaluate
         const string title = "Processor under load";
         if (!ran) return new(TestIds.Cpu, title, TestOutcome.Skipped, "Stopped before enough data was collected.");
 
-        string temp = r.MaxTempC is { } max ? $"{max:0} °C max{(r.TempLimited ? ", approximate sensor" : "")}" : "temperature not available";
+        double? sustainedTemp = r.SustainedTempC;
+        string temp = Temperature(sustainedTemp, r.MaxTempC, r.TempLimited);
         double? held = r.Throttle.SustainedPerformancePercent;
 
         if (r.Throttle is { Throttled: true, Reason: "thermal" })
             return new(TestIds.Cpu, title, TestOutcome.Fail,
                 $"Overheating slowed the processor to {held:0}% of its base speed (thermal throttling, {temp}). " +
                 "Clean the fan and vents and replace the thermal paste.");
-        if (r.MaxTempC >= 100 && !r.TempLimited)
+        // A brief peak (often the first seconds, before the fan speeds up) isn't overheating; staying there is.
+        if (sustainedTemp >= OverheatC && !r.TempLimited)
             return new(TestIds.Cpu, title, TestOutcome.Fail,
-                $"Overheated, reaching {r.MaxTempC:0} °C. Clean the fan and vents and replace the thermal paste.");
+                $"Overheated, staying at {sustainedTemp:0} °C or more for most of the run. Clean the fan and vents and replace the thermal paste.");
         if (r.Throttle is { Throttled: true })
             return new(TestIds.Cpu, title, TestOutcome.Warn,
                 $"Held only {held:0}% of its base speed while cool ({temp}). " +
@@ -82,6 +91,23 @@ public static class Evaluate
             : "Speed couldn't be measured.";
         return new(TestIds.Cpu, title, TestOutcome.Pass, $"Stable, {temp}. {speed}");
     }
+
+    /// <summary>"78 °C sustained, 100 °C peak": the temperature held for most of the run first, so a brief peak isn't read as the verdict.</summary>
+    private static string Temperature(double? sustained, double? max, bool approximate)
+    {
+        string? text = (sustained, max) switch
+        {
+            ({ } s, { } m) when PeakShown(s, m) => $"{s:0} °C sustained, {m:0} °C peak",
+            ({ } s, _) => $"{s:0} °C sustained",
+            (null, { } m) => $"{m:0} °C max",
+            _ => null,
+        };
+        return text is null ? "temperature not available" : text + (approximate ? ", approximate sensor" : "");
+    }
+
+    /// <summary>Worth showing the peak next to the sustained temperature only when it prints higher.</summary>
+    public static bool PeakShown(double sustained, double peak) =>
+        peak.ToString("0", System.Globalization.CultureInfo.InvariantCulture) != sustained.ToString("0", System.Globalization.CultureInfo.InvariantCulture);
 
     public static TestResult DiskSpeed(DiskBenchmarkResult b)
     {

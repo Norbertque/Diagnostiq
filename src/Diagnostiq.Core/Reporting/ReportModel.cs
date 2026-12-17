@@ -28,8 +28,10 @@ public sealed record ReportWin11(string Verdict, bool RunningWindows11, IReadOnl
 
 public sealed record ReportTest(string Id, string Title, string Outcome, string? Detail);
 
+/// <param name="MaxTempC">The single hottest reading, often a brief spike as the load starts.</param>
+/// <param name="SustainedTempC">The temperature held for most of the run after warm-up; overheating is judged on this.</param>
 /// <param name="Series">Downsampled to at most ~120 points: seconds, °C, MHz, load %.</param>
-public sealed record ReportStress(double Minutes, double? MaxTempC, double? AverageTempC, bool TempApproximate,
+public sealed record ReportStress(double Minutes, double? MaxTempC, double? SustainedTempC, double? AverageTempC, bool TempApproximate,
     double? SustainedClockPercent, string? Throttling, IReadOnlyList<ReportSample> Series);
 
 public sealed record ReportSample(int Second, double? TempC, double? ClockMHz, double? LoadPercent);
@@ -81,7 +83,7 @@ public sealed record ReportModel(
         int step = Math.Max(1, r.Samples.Count / 120);
         var series = r.Samples.Where((_, i) => i % step == 0)
             .Select(x => new ReportSample((int)x.At.TotalSeconds, x.CpuTempC, x.ClockMHz, x.CpuLoadPercent)).ToList();
-        return new ReportStress(Math.Round(r.Duration.TotalMinutes, 1), r.MaxTempC, r.AverageTempC, r.TempLimited,
+        return new ReportStress(Math.Round(r.Duration.TotalMinutes, 1), r.MaxTempC, r.SustainedTempC, r.AverageTempC, r.TempLimited,
             r.Throttle.SustainedPerformancePercent,
             r.Throttle.Throttled ? (r.Throttle.Reason == "thermal" ? "Thermal throttling" : "Power limited") : null,
             series);

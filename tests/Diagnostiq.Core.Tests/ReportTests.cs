@@ -15,7 +15,7 @@ public class ReportTests
             ["Camera"], ["USB ports"]),
         new ReportWin11("Ready", true, [new ReportWin11Check("TPM 2.0", "Pass", "TPM 2.0.", null)]),
         [new ReportTest("keyboard", "Keyboard", "Fail", "82 of 84 keys worked.")],
-        new ReportStress(5, 91, 84, false, 118, null,
+        new ReportStress(5, 91, 86, 84, false, 118, null,
             Enumerable.Range(0, 30).Select(i => new ReportSample(i * 10, 70 + i % 5, 3000 + i, 100)).ToList()),
         [new ReportSection("Processor", [new ReportRow("Name", "12th Gen Intel Core i7-1265U")])],
         [new ReportSection("Windows & security", [new ReportRow("Activation", "Activated (OEM)", "Pass")])]);

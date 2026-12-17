@@ -186,7 +186,7 @@ public sealed class HardwarePage : UserControl
             .Row("Design capacity", b.DesignCapacityMWh is { } dc ? $"{dc / 1000.0:0.#} Wh" : null)
             .Row("Full charge capacity", b.FullChargeCapacityMWh is { } fc ? $"{fc / 1000.0:0.#} Wh" : null)
             .Row("Charge cycles", b.CycleCount?.ToString())
-            .Row("Power", live?.Charging == true ? $"Charging{(live.ChargeRateMw is > 0 and var r ? $" at {r / 1000.0:0.#} W" : "")}"
+            .Row("Power", live?.Charging == true ? $"Charging{(live.ChargeWatts is { } r ? $" at {r:0.#} W" : "")}"
                         : b.OnAcPower == true ? "Plugged in" : live?.DischargeWatts is { } w ? $"On battery, drawing {w:0.0} W" : "On battery")
             .Row("Batteries", b.BatteryCount > 1 ? b.BatteryCount.ToString() : null);
     }
